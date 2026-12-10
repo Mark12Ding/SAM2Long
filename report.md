@@ -94,7 +94,9 @@ python .\sav_dataset\sav_evaluator.py `
 This reported the following
 
 ```ps
-
+Summary:
+Global score: J&F: 78.2 J: 74.5 F: 81.9
+Time taken: 765.21s
 ```
 
 Next I changed the baseline SAM2 so that it also offloads the video and state to the cpu, and ran it:
