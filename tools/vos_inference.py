@@ -148,6 +148,8 @@ def vos_inference(
     uncertainty=2,
     use_all_masks=False,
     per_obj_png_file=False,
+    offload_video_to_cpu=False,
+    offload_state_to_cpu=False,
 ):
     """Run VOS inference on a single video with the given predictor."""
     # load the video frames and initialize the inference state on this video
@@ -160,7 +162,10 @@ def vos_inference(
     # frame_names.sort(key=lambda p: int(os.path.splitext(p)[0].split('frame')[-1]))
     frame_names.sort(key=lambda p: int(os.path.splitext(p)[0]))
     inference_state = predictor.init_state(
-        video_path=video_dir, async_loading_frames=False
+        video_path=video_dir,
+        offload_video_to_cpu=offload_video_to_cpu,
+        offload_state_to_cpu=offload_state_to_cpu,
+        async_loading_frames=False,
     )
     height = inference_state["video_height"]
     width = inference_state["video_width"]
@@ -288,6 +293,8 @@ def vos_separate_inference_per_object(
     uncertainty=2,
     use_all_masks=False,
     per_obj_png_file=False,
+    offload_video_to_cpu=False,
+    offload_state_to_cpu=False,
 ):
     """
     Run VOS inference on a single video with the given predictor.
@@ -307,7 +314,10 @@ def vos_separate_inference_per_object(
     frame_names.sort(key=lambda p: int(os.path.splitext(p)[0].split('frame_')[-1]))
     # frame_names.sort(key=lambda p: int(os.path.splitext(p)[0]))
     inference_state = predictor.init_state(
-        video_path=video_dir, async_loading_frames=False
+        video_path=video_dir,
+        offload_video_to_cpu=offload_video_to_cpu,
+        offload_state_to_cpu=offload_state_to_cpu,
+        async_loading_frames=False,
     )
     
     inference_state['num_pathway'] = num_pathway
@@ -496,6 +506,16 @@ def main():
         help="control the mask diversity",
     )
     parser.add_argument(
+        "--offload_video_to_cpu",
+        action="store_true",
+        help="offload video frames to CPU memory",
+    )
+    parser.add_argument(
+        "--offload_state_to_cpu",
+        action="store_true",
+        help="offload inference state to CPU memory",
+    )
+    parser.add_argument(
         "--chunk_id",
         type=int,
         default=0,
@@ -566,6 +586,8 @@ def main():
             score_thresh=args.score_thresh,
             use_all_masks=args.use_all_masks,
             per_obj_png_file=args.per_obj_png_file,
+            offload_video_to_cpu=args.offload_video_to_cpu,
+            offload_state_to_cpu=args.offload_state_to_cpu,
         )
 
     print(
