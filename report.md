@@ -1,3 +1,5 @@
+This report is just a sketch where I logged what I did.
+
 Create a new python venv:
 
 ```ps
@@ -168,3 +170,33 @@ Proposed improvements:
 1. Instead of measuring predicted IoU values when comparing the 9 outputs of the Pathways to find the top three, calculate IoU of their predicted binary mask values
 
 2. When calculating score j do not add score i unconditionally. Use a contant neutral such as log(0.5) or skip it if object score is 0 (or maybe is <= -uncertainty ?)
+
+Implemented 2 improvements and ran 4 runs on a smaller dataset for ablation:
+
+```ps
+python -m tools.vos_inference `
+  --sam2_cfg configs/sam2.1/sam2.1_hiera_t.yaml `
+  --sam2_checkpoint .\checkpoints\sam2.1_hiera_tiny.pt `
+  --base_video_dir D:\sav_data\sav_val\JPEGImages_24fps `
+  --input_mask_dir D:\sav_data\sav_val\Annotations_6fps `
+  --video_list_file D:\sav_outputs\ablation_videos.txt `
+  --per_obj_png_file --num_pathway 3 --iou_thre 0.3 --uncertainty 2 `
+  --offload_video_to_cpu --offload_state_to_cpu `
+  --output_mask_dir D:\sav_outputs\ablation_control
+```
+
+for baseline. Then, ran 3 different configurations:
+
+```ps
+--output_mask_dir D:\sav_outputs\ablation_diversity --mask_diversity_iou 0.8
+--output_mask_dir D:\sav_outputs\ablation_absence --skip_confident_absence_score
+--output_mask_dir D:\sav_outputs\ablation_combined --mask_diversity_iou 0.8 --skip_confident_absence_score
+```
+
+Then scored each run:
+
+```ps
+python .\sav_dataset\sav_evaluator.py `
+  --gt_root D:\sav_data\sav_val\Annotations_6fps `
+  --pred_root D:\sav_outputs\ablation_control
+```
