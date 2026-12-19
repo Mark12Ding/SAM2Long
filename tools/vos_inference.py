@@ -148,6 +148,10 @@ def vos_inference(
     uncertainty=2,
     use_all_masks=False,
     per_obj_png_file=False,
+    offload_video_to_cpu=False,
+    offload_state_to_cpu=False,
+    mask_diversity_iou=None,
+    skip_confident_absence_score=False,
 ):
     """Run VOS inference on a single video with the given predictor."""
     # load the video frames and initialize the inference state on this video
@@ -160,7 +164,10 @@ def vos_inference(
     # frame_names.sort(key=lambda p: int(os.path.splitext(p)[0].split('frame')[-1]))
     frame_names.sort(key=lambda p: int(os.path.splitext(p)[0]))
     inference_state = predictor.init_state(
-        video_path=video_dir, async_loading_frames=False
+        video_path=video_dir,
+        offload_video_to_cpu=offload_video_to_cpu,
+        offload_state_to_cpu=offload_state_to_cpu,
+        async_loading_frames=False,
     )
     height = inference_state["video_height"]
     width = inference_state["video_width"]
@@ -168,6 +175,8 @@ def vos_inference(
     inference_state['num_pathway'] = num_pathway
     inference_state['iou_thre'] = iou_thre
     inference_state['uncertainty'] = uncertainty
+    inference_state["mask_diversity_iou"] = mask_diversity_iou
+    inference_state["skip_confident_absence_score"] = skip_confident_absence_score
 
     input_palette = None
 
@@ -288,6 +297,10 @@ def vos_separate_inference_per_object(
     uncertainty=2,
     use_all_masks=False,
     per_obj_png_file=False,
+    offload_video_to_cpu=False,
+    offload_state_to_cpu=False,
+    mask_diversity_iou=None,
+    skip_confident_absence_score=False,
 ):
     """
     Run VOS inference on a single video with the given predictor.
@@ -307,12 +320,17 @@ def vos_separate_inference_per_object(
     frame_names.sort(key=lambda p: int(os.path.splitext(p)[0].split('frame_')[-1]))
     # frame_names.sort(key=lambda p: int(os.path.splitext(p)[0]))
     inference_state = predictor.init_state(
-        video_path=video_dir, async_loading_frames=False
+        video_path=video_dir,
+        offload_video_to_cpu=offload_video_to_cpu,
+        offload_state_to_cpu=offload_state_to_cpu,
+        async_loading_frames=False,
     )
     
     inference_state['num_pathway'] = num_pathway
     inference_state['iou_thre'] = iou_thre
     inference_state['uncertainty'] = uncertainty
+    inference_state["mask_diversity_iou"] = mask_diversity_iou
+    inference_state["skip_confident_absence_score"] = skip_confident_absence_score
 
     height = inference_state["video_height"]
     width = inference_state["video_width"]
@@ -344,6 +362,7 @@ def vos_separate_inference_per_object(
     # run inference separately for each object in the video
     object_ids = sorted(inputs_per_object)
     output_scores_per_object = defaultdict(dict)
+    output_palette = input_palette or DAVIS_PALETTE
     for object_id in object_ids:
         # add those input masks to SAM 2 inference state before propagation
         input_frame_inds = sorted(inputs_per_object[object_id])
@@ -355,23 +374,45 @@ def vos_separate_inference_per_object(
                 obj_id=object_id,
                 mask=inputs_per_object[object_id][input_frame_idx],
             )
-        out_obj_ids, out_mask_logits = predictor.propagate_in_video(inference_state, start_frame_idx=min(input_frame_inds), reverse=False,)
-        for frame_idx in range(min(input_frame_inds), inference_state['num_frames']):
-            output_scores_per_object[object_id][frame_idx] = out_mask_logits[frame_idx-min(input_frame_inds)].cpu().numpy()
+        start_frame_idx = input_frame_inds[0]
+        if per_obj_png_file:
+            def save_frame(frame_idx, mask):
+                save_masks_to_dir(
+                    output_mask_dir=output_mask_dir,
+                    video_name=video_name,
+                    frame_name=frame_names[frame_idx],
+                    per_obj_output_mask={object_id: mask},
+                    height=height,
+                    width=width,
+                    per_obj_png_file=True,
+                    output_palette=output_palette,
+                )
 
-        # run propagation throughout the video and collect the results in a dict
-        # for out_frame_idx, _, out_mask_logits in predictor.propagate_in_video(
-        #     inference_state,
-        #     start_frame_idx=min(input_frame_inds),
-        #     reverse=False,
-        # ):
-        #     obj_scores = out_mask_logits.cpu().numpy()
-        #     output_scores_per_object[object_id][out_frame_idx] = obj_scores
+            _, mask_logits = predictor.propagate_in_video(
+                inference_state, start_frame_idx=start_frame_idx, stream_masks=True
+            )
+            for frame_idx, logits in enumerate(mask_logits, start=start_frame_idx):
+                save_frame(frame_idx, (logits.cpu().float() > score_thresh).numpy())
 
-    
+            if start_frame_idx:
+                missing_mask = (
+                    torch.full((height, width), -1024.0, dtype=torch.float32)
+                    > score_thresh
+                ).numpy()
+                for frame_idx in range(start_frame_idx):
+                    save_frame(frame_idx, missing_mask)
+        else:
+            _, out_mask_logits = predictor.propagate_in_video(
+                inference_state, start_frame_idx=start_frame_idx
+            )
+            for frame_idx, logits in enumerate(out_mask_logits, start=start_frame_idx):
+                output_scores_per_object[object_id][frame_idx] = logits.cpu().numpy()
+
+    if per_obj_png_file and object_ids:
+        return
+
     # post-processing: consolidate the per-object scores into per-frame masks
     os.makedirs(os.path.join(output_mask_dir, video_name), exist_ok=True)
-    output_palette = input_palette or DAVIS_PALETTE
     video_segments = {}  # video_segments contains the per-frame segmentation results
     for frame_idx in range(len(frame_names)):
         scores = torch.full(
@@ -496,6 +537,26 @@ def main():
         help="control the mask diversity",
     )
     parser.add_argument(
+        "--mask_diversity_iou",
+        type=float,
+        help="maximum binary-mask IoU between preferred pathways on uncertain frames (default: use predicted-IoU diversity)",
+    )
+    parser.add_argument(
+        "--skip_confident_absence_score",
+        action="store_true",
+        help="when all pathways confidently predict absence, keep each parent's best-IoU child without changing its score",
+    )
+    parser.add_argument(
+        "--offload_video_to_cpu",
+        action="store_true",
+        help="offload video frames to CPU memory",
+    )
+    parser.add_argument(
+        "--offload_state_to_cpu",
+        action="store_true",
+        help="offload inference state to CPU memory",
+    )
+    parser.add_argument(
         "--chunk_id",
         type=int,
         default=0,
@@ -520,6 +581,8 @@ def main():
         help="the number of node (8 cards) used",
     )
     args = parser.parse_args()
+    if args.mask_diversity_iou is not None and not 0 <= args.mask_diversity_iou <= 1:
+        parser.error("--mask_diversity_iou must be between 0 and 1")
 
     # if we use per-object PNG files, they could possibly overlap in inputs and outputs
     hydra_overrides_extra = [
@@ -566,6 +629,10 @@ def main():
             score_thresh=args.score_thresh,
             use_all_masks=args.use_all_masks,
             per_obj_png_file=args.per_obj_png_file,
+            offload_video_to_cpu=args.offload_video_to_cpu,
+            offload_state_to_cpu=args.offload_state_to_cpu,
+            mask_diversity_iou=args.mask_diversity_iou,
+            skip_confident_absence_score=args.skip_confident_absence_score,
         )
 
     print(

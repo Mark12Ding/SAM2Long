@@ -18,6 +18,53 @@ import pdb
 import numpy as np
 from copy import deepcopy
 
+
+def _select_mask_diverse_topk_scores(sorted_scores, num_pathways, mask_diversity_iou):
+    if num_pathways == 1:
+        return sorted_scores[:1]
+
+    # Create binary masks from predicted masks
+    masks = torch.stack(
+        [out["pred_masks"][0, mask_idx] > 0 for _, mask_idx, _, _, out in sorted_scores]
+    ).flatten(1).float()
+
+    # Inference runs under autocast, disable it for pixel-count precision
+    with torch.autocast(device_type=masks.device.type, enabled=False):
+        intersections = masks @ masks.T
+        areas = masks.sum(dim=1)
+        unions = areas[:, None] + areas[None, :] - intersections
+        mask_ious = torch.where(unions > 0, intersections / unions.clamp_min(1), 1)
+
+    # Select only diverse masks
+    selected, rejected = [], []
+    for candidate, row in enumerate(mask_ious.tolist()):
+        if all(row[other] <= mask_diversity_iou for other in selected):
+            selected.append(candidate)
+            if len(selected) == num_pathways:
+                break
+        else:
+            rejected.append(candidate)
+
+    # Lineage-preserving fallback
+    if len(selected) < num_pathways:
+        represented_parents = {sorted_scores[i][0] for i in selected}
+        still_rejected = []
+        for candidate in rejected:
+            parent = sorted_scores[candidate][0]
+            if parent not in represented_parents:
+                selected.append(candidate)
+                represented_parents.add(parent)
+                if len(selected) == num_pathways:
+                    break
+            else:
+                still_rejected.append(candidate)
+        # Only if fewer than P parent pathways exist, fill from remaining rejected candidates
+        selected.extend(still_rejected[: num_pathways - len(selected)])
+
+    # Preserve score order
+    return [sorted_scores[i] for i in sorted(selected)]
+
+
 class SAM2VideoPredictor(SAM2Base):
     """The predictor class to handle user interactions and manage inference states."""
 
@@ -672,8 +719,10 @@ class SAM2VideoPredictor(SAM2Base):
         start_frame_idx=None,
         max_frame_num_to_track=None,
         reverse=False,
+        *,
+        stream_masks=False,
     ):
-        """Propagate the input points across frames to track in the entire video."""
+        """Track the video and return object IDs and final masks, optionally as an iterator."""
         self.propagate_in_video_preflight(inference_state)
         output_dict = inference_state["output_dict"]
         consolidated_frame_inds = inference_state["consolidated_frame_inds"]
@@ -738,14 +787,8 @@ class SAM2VideoPredictor(SAM2Base):
                     start_frame_idx=start_frame_idx,
                 )
                 output_dict[storage_key][frame_idx] = current_out
-        mask = [self._get_orig_video_res_output(inference_state, output_dict["cond_frame_outputs"][start_frame_idx]["pred_masks"])[1]]
-        for i in range(start_frame_idx+1, num_frames):
-            mask.append(
-                self._get_orig_video_res_output(
-                    inference_state, 
-                    output_dict["non_cond_frame_outputs"][i]["pred_masks"][...,mem_pick_indexs[0][i]])[1]
-                    )
-        return obj_ids, mask
+        masks = self._iter_final_masks(inference_state, start_frame_idx, mem_pick_indexs)
+        return obj_ids, masks if stream_masks else list(masks)
 
         # Create slices of per-object outputs for subsequent interaction with each
         # individual object after tracking.
@@ -760,6 +803,18 @@ class SAM2VideoPredictor(SAM2Base):
         #     inference_state, pred_masks
         # )
         # yield frame_idx, obj_ids, video_res_masks
+
+    @torch.inference_mode()
+    def _iter_final_masks(self, inference_state, start_frame_idx, mem_pick_indexs):
+        output_dict = inference_state["output_dict"]
+        pred_masks = output_dict["cond_frame_outputs"][start_frame_idx]["pred_masks"]
+        yield self._get_orig_video_res_output(inference_state, pred_masks)[1]
+
+        for i in range(start_frame_idx + 1, inference_state["num_frames"]):
+            pred_masks = output_dict["non_cond_frame_outputs"][i]["pred_masks"][
+                ..., mem_pick_indexs[0][i]
+            ]
+            yield self._get_orig_video_res_output(inference_state, pred_masks)[1]
 
     def _add_output_per_object(
         self, inference_state, frame_idx, current_out, storage_key
@@ -990,11 +1045,11 @@ class SAM2VideoPredictor(SAM2Base):
             
             if maskmem_features is not None:
                 maskmem_features = maskmem_features.to(torch.bfloat16)
-                maskmem_features = maskmem_features.to(storage_device, non_blocking=True)
+                maskmem_features = maskmem_features.to(storage_device)
 
             maskmem_pos_enc = self._get_maskmem_pos_enc(inference_state, current_out)
             pred_masks_gpu = current_out["pred_masks"]
-            pred_masks = pred_masks_gpu.to(storage_device, non_blocking=True)
+            pred_masks = pred_masks_gpu.to(storage_device)
             
             
             if frame_idx == start_frame_idx + 1: ###initialize 
@@ -1042,20 +1097,31 @@ class SAM2VideoPredictor(SAM2Base):
         
             all_scores = []
             object_scores = []
+            uncertainty = inference_state["uncertainty"]
+            skip_frame_score = False
+            if inference_state.get("skip_confident_absence_score", False):
+                skip_frame_score = all(
+                    out["object_score_logits"].item() < -uncertainty for _, out in current_outs
+                )
             for pathway_id, current_out in current_outs:
                 score_i = output_dict['non_cond_frame_outputs'][frame_idx-1]['acc_score'][pathway_id]
                 object_score = current_out['object_score_logits']
                 object_scores.append(object_score.abs().item())
                 ious = current_out['ious']
-                for j in range(3):  # son branch
-                    score_j = score_i + np.log(ious[0, j].item()+1e-5)
+                # Keep one child per parent when cumulative scores are frozen
+                mask_indices = (ious[0].argmax().item(),) if skip_frame_score else range(3)
+                for j in mask_indices:
+                    score_j = score_i if skip_frame_score else score_i + np.log(ious[0, j].item()+1e-5)
                     iou_with_object = ious[0, j].float() if object_score.item() > 0 else -ious[0, j].float()
                     all_scores.append((pathway_id, j, score_j, iou_with_object.item(), current_out))
             topk_scores = []
             sorted_scores = sorted(all_scores, key=lambda x: x[2], reverse=True)
-            if max(object_scores) > inference_state['uncertainty']:
+            mask_diversity_iou = inference_state.get("mask_diversity_iou")
+            if max(object_scores) > uncertainty:
                 for score in sorted_scores[:run_time]:
                     topk_scores.append(score)
+            elif mask_diversity_iou is not None:
+                topk_scores = _select_mask_diverse_topk_scores(sorted_scores, run_time, mask_diversity_iou)
             else:
                 seen_values = set()
                 for score in sorted_scores: 
@@ -1093,7 +1159,7 @@ class SAM2VideoPredictor(SAM2Base):
                     is_mask_from_pts=False,
                 )                
                 maskmem_features = maskmem_features.to(torch.bfloat16)
-                maskmem_features = maskmem_features.to(storage_device, non_blocking=True)
+                maskmem_features = maskmem_features.to(storage_device)
                 temp_maskmem_feat.append(maskmem_features)
                 temp_pred_masks.append(current_out["pred_masks"][:,j:j+1])
                 temp_obj_ptr.append(current_out["obj_ptr"][:,j])
@@ -1109,7 +1175,7 @@ class SAM2VideoPredictor(SAM2Base):
             compact_current_out = {
                 "maskmem_features": torch.stack(temp_maskmem_feat, -1), ### N, 64, 64, 64
                 "maskmem_pos_enc": maskmem_pos_enc,
-                "pred_masks": torch.stack(temp_pred_masks, -1).to(storage_device, non_blocking=True), ### N, 1, 256, 256
+                "pred_masks": torch.stack(temp_pred_masks, -1).to(storage_device), ### N, 1, 256, 256
                 "obj_ptr": torch.stack(temp_obj_ptr, -1), ### N, 256
                 "object_score_logits": torch.stack(temp_score_logit, -1),
                 "acc_score": temp_acc_score,
@@ -1146,7 +1212,7 @@ class SAM2VideoPredictor(SAM2Base):
         # optionally offload the output to CPU memory to save GPU space
         storage_device = inference_state["storage_device"]
         maskmem_features = maskmem_features.to(torch.bfloat16)
-        maskmem_features = maskmem_features.to(storage_device, non_blocking=True)
+        maskmem_features = maskmem_features.to(storage_device)
         # "maskmem_pos_enc" is the same across frames, so we only need to store one copy of it
         maskmem_pos_enc = self._get_maskmem_pos_enc(
             inference_state, {"maskmem_pos_enc": maskmem_pos_enc}
